@@ -1,69 +1,60 @@
-from http.server import BaseHTTPRequestHandler
+from concurrent.futures import ThreadPoolExecutor
+
+from flask import Flask, jsonify
 import cloudscraper
 from bs4 import BeautifulSoup
-import json
 
-class handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        # Mapeo de minerales con sus símbolos y URLs alternativas
-        minerales_target = {
-            'Níquel': {'symbol': 'LN1:COM', 'href': '/commodity/nickel'},
-            'Aluminio': {'symbol': 'LMAAH:COM', 'href': '/commodity/aluminum'},
-            'Estaño': {'symbol': 'LMSN:COM', 'href': '/commodity/tin'}
-        }
-        resultados = {}
-        
-        try:
-            scraper = cloudscraper.create_scraper(
-                browser={
-                    'browser': 'chrome',
-                    'platform': 'windows',
-                    'desktop': True
-                }
-            )
-            
-            url = "https://tradingeconomics.com/commodities"
-            res = scraper.get(url, timeout=10)
-            
-            if res.status_code == 200:
-                soup = BeautifulSoup(res.text, 'html.parser')
-                
-                for nombre, info in minerales_target.items():
-                    try:
-                        # Buscamos primero por atributo data-symbol
-                        fila = soup.find('tr', {'data-symbol': info['symbol']})
-                        
-                        # Fallback por URL si el símbolo cambia en el HTML
-                        if not fila:
-                            enlace = soup.find('a', href=lambda h: h and info['href'] in h)
-                            if enlace:
-                                fila = enlace.find_parent('tr')
+app = Flask(__name__)
 
-                        if fila:
-                            precio_raw = fila.find('td', id='p')
-                            resultados[nombre] = precio_raw.text.strip() if precio_raw else "N/A"
-                        else:
-                            resultados[nombre] = "No encontrado"
-                    except Exception:
-                        resultados[nombre] = "Error al procesar"
-                
-                payload = {
-                    "datos": resultados,
-                    "status": "success"
-                }
-                status_code = 200
-            else:
-                payload = {"error": f"Error del sitio origen: {res.status_code}"}
-                status_code = 502
+# ---- CONFIGURACIÓN: para agregar otro mineral, añade una línea ----
+MINERALES = [
+    {"material": "Aluminio (Tonelada)", "url": "https://tradingeconomics.com/commodity/aluminum"},
+    {"material": "Estaño (Tonelada)",   "url": "https://tradingeconomics.com/commodity/tin"},
+    {"material": "Níquel (Tonelada)",   "url": "https://tradingeconomics.com/commodity/nickel"},
+]
+# ------------------------------------------------------------------
 
-        except Exception as e:
-            payload = {"error": str(e)}
-            status_code = 500
 
-        # Respuesta JSON para Vercel
-        self.send_response(status_code)
-        self.send_header('Content-type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.end_headers()
-        self.wfile.write(json.dumps(payload).encode('utf-8'))
-        return
+def a_numero(texto):
+    try:
+        return float(texto.strip().replace(',', ''))
+    except (ValueError, AttributeError):
+        return None
+
+
+def consultar(cfg):
+    """Devuelve {"material": ..., "valor": ...}. Si falla, valor es null."""
+    try:
+        scraper = cloudscraper.create_scraper(
+            browser={'browser': 'chrome', 'platform': 'windows', 'desktop': True}
+        )
+        res = scraper.get(cfg["url"], timeout=10)
+
+        if res.status_code != 200:
+            return {"material": cfg["material"], "valor": None}
+
+        soup = BeautifulSoup(res.text, 'html.parser')
+        span = soup.find('span', id='market_last')
+        valor = a_numero(span.get_text()) if span else None
+
+        return {"material": cfg["material"], "valor": valor}
+
+    except Exception:
+        return {"material": cfg["material"], "valor": None}
+
+
+def respuesta(payload, status_code=200):
+    r = jsonify(payload)
+    r.status_code = status_code
+    r.headers['Access-Control-Allow-Origin'] = '*'
+    return r
+
+
+@app.route('/', defaults={'path': ''})
+@app.route('/<path:path>')
+def precios(path):
+    with ThreadPoolExecutor(max_workers=len(MINERALES)) as ex:
+        resultados = list(ex.map(consultar, MINERALES))
+
+    hay_exito = any(r["valor"] is not None for r in resultados)
+    return respuesta(resultados, 200 if hay_exito else 502)
